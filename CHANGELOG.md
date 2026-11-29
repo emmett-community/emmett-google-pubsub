@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-11-29
+
+### Added
+
+- The retry and dead letter policy declared for a subscription that already exists is applied to it. On `start()`, when `retryPolicy` or `deadLetterPolicy` is declared (in the `subscriptionOptions` of the bus or in `subscribeWithOptions`), the stored policy is compared with the declared one and updated if it differs. Only what is declared is compared. If the update fails, a warning with the declared and the stored policy is logged and the bus goes on. Before, the policy was applied only when the subscription was created, so a service that added it later kept the policy of the old subscription (a deployed service redelivered a failing message at once: 465 error records in 3 minutes).
+- `getOrCreateSubscription` takes an optional logger as its sixth argument.
+- `getMetadata` and `setMetadata` on the in-memory subscription of `/testing`, and the retry policy kept by `create`.
+
 ## [0.8.0] - 2026-11-09
 
 ### Added

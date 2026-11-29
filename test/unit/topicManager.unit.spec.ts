@@ -228,6 +228,205 @@ describe('TopicManager', () => {
         });
       });
 
+      describe('policy of a subscription that already exists', () => {
+        const existingWith = (metadata: Record<string, unknown>) => {
+          const subscription = {
+            exists: jest.fn().mockResolvedValue([true]),
+            create: jest.fn(),
+            getMetadata: jest.fn().mockResolvedValue([metadata]),
+            setMetadata: jest.fn().mockResolvedValue([{}]),
+          };
+          const topic = {
+            subscription: jest.fn().mockReturnValue(subscription),
+          } as unknown as Topic;
+          return { subscription, topic };
+        };
+
+        const declared = {
+          retryPolicy: {
+            minimumBackoff: { seconds: 10 },
+            maximumBackoff: { seconds: 600 },
+          },
+          deadLetterPolicy: {
+            deadLetterTopic: 'projects/p/topics/svc-dlq',
+            maxDeliveryAttempts: 10,
+          },
+        };
+
+        it('updates the policy when the subscription has none', async () => {
+          const { subscription, topic } = existingWith({ name: 'sub' });
+          const logger = createMockLogger();
+
+          await getOrCreateSubscription(
+            topic,
+            'sub',
+            declared,
+            undefined,
+            undefined,
+            logger,
+          );
+
+          expect(subscription.create).not.toHaveBeenCalled();
+          expect(subscription.setMetadata).toHaveBeenCalledWith({
+            retryPolicy: {
+              minimumBackoff: { seconds: 10 },
+              maximumBackoff: { seconds: 600 },
+            },
+            deadLetterPolicy: {
+              deadLetterTopic: 'projects/p/topics/svc-dlq',
+              maxDeliveryAttempts: 10,
+            },
+          });
+          expect(logger.info).toHaveBeenCalled();
+        });
+
+        it('updates only what differs, reading the seconds the API returns as text', async () => {
+          const { subscription, topic } = existingWith({
+            retryPolicy: {
+              minimumBackoff: { seconds: '10', nanos: 0 },
+              maximumBackoff: { seconds: '600', nanos: 0 },
+            },
+            deadLetterPolicy: {
+              deadLetterTopic: 'projects/p/topics/svc-dlq',
+              maxDeliveryAttempts: 5,
+            },
+          });
+
+          await getOrCreateSubscription(topic, 'sub', declared);
+
+          expect(subscription.setMetadata).toHaveBeenCalledTimes(1);
+          expect(subscription.setMetadata).toHaveBeenCalledWith({
+            deadLetterPolicy: {
+              deadLetterTopic: 'projects/p/topics/svc-dlq',
+              maxDeliveryAttempts: 10,
+            },
+          });
+        });
+
+        it('does not update a policy that is already the declared one', async () => {
+          const { subscription, topic } = existingWith({
+            retryPolicy: {
+              minimumBackoff: { seconds: '10' },
+              maximumBackoff: { seconds: '600' },
+            },
+            deadLetterPolicy: {
+              deadLetterTopic: 'projects/p/topics/svc-dlq',
+              maxDeliveryAttempts: 10,
+            },
+          });
+
+          await getOrCreateSubscription(topic, 'sub', declared);
+
+          expect(subscription.setMetadata).not.toHaveBeenCalled();
+        });
+
+        it('keeps what it has for the part of a policy that is not declared', async () => {
+          const { subscription, topic } = existingWith({
+            retryPolicy: {
+              minimumBackoff: { seconds: '1' },
+              maximumBackoff: { seconds: '300' },
+            },
+          });
+
+          await getOrCreateSubscription(topic, 'sub', {
+            retryPolicy: { minimumBackoff: { seconds: 10 } },
+          });
+
+          expect(subscription.setMetadata).toHaveBeenCalledWith({
+            retryPolicy: {
+              minimumBackoff: { seconds: 10 },
+              maximumBackoff: { seconds: 300 },
+            },
+          });
+        });
+
+        it('creates the dead letter topic and refers to it by its qualified name', async () => {
+          const { subscription, topic } = existingWith({ name: 'sub' });
+          const deadLetter = {
+            name: 'projects/p/topics/late-dlq',
+            exists: jest.fn().mockResolvedValue([false]),
+            create: jest.fn().mockResolvedValue([{}]),
+          };
+          const pubsub = {
+            topic: jest.fn().mockReturnValue(deadLetter),
+          } as unknown as PubSub;
+
+          await getOrCreateSubscription(
+            topic,
+            'sub',
+            { deadLetterPolicy: { deadLetterTopic: 'late-dlq' } },
+            undefined,
+            pubsub,
+          );
+
+          expect(deadLetter.create).toHaveBeenCalled();
+          expect(subscription.setMetadata).toHaveBeenCalledWith({
+            deadLetterPolicy: { deadLetterTopic: 'projects/p/topics/late-dlq' },
+          });
+        });
+
+        it('does not read the subscription when no policy is declared', async () => {
+          const { subscription, topic } = existingWith({ name: 'sub' });
+
+          await getOrCreateSubscription(topic, 'sub', {
+            ackDeadlineSeconds: 30,
+          });
+
+          expect(subscription.getMetadata).not.toHaveBeenCalled();
+          expect(subscription.setMetadata).not.toHaveBeenCalled();
+        });
+
+        it('warns with the declared and the current policy, and goes on, when the update fails', async () => {
+          const { subscription, topic } = existingWith({
+            retryPolicy: { minimumBackoff: { seconds: '1' } },
+          });
+          subscription.setMetadata.mockRejectedValue(
+            new Error('7 PERMISSION_DENIED'),
+          );
+          const logger = createMockLogger();
+
+          const result = await getOrCreateSubscription(
+            topic,
+            'sub',
+            declared,
+            undefined,
+            undefined,
+            logger,
+          );
+
+          expect(result).toBe(subscription);
+          expect(logger.warn).toHaveBeenCalledTimes(1);
+          const [context] = logger.warn.mock.calls[0] as [
+            Record<string, unknown>,
+          ];
+          expect(context).toMatchObject({
+            subscription: 'sub',
+            declared: { retryPolicy: declared.retryPolicy },
+            current: { retryPolicy: { minimumBackoff: { seconds: '1' } } },
+          });
+          expect(context.err).toBeInstanceOf(Error);
+        });
+
+        it('warns and goes on when the stored policy cannot be read', async () => {
+          const { subscription, topic } = existingWith({ name: 'sub' });
+          subscription.getMetadata.mockRejectedValue(new Error('unavailable'));
+          const logger = createMockLogger();
+
+          await expect(
+            getOrCreateSubscription(
+              topic,
+              'sub',
+              declared,
+              undefined,
+              undefined,
+              logger,
+            ),
+          ).resolves.toBe(subscription);
+
+          expect(logger.warn).toHaveBeenCalledTimes(1);
+        });
+      });
+
       it('should throw error if subscription operations fail', async () => {
         const mockSubscription = {
           exists: jest.fn().mockRejectedValue(new Error('Network error')),

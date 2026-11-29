@@ -1,6 +1,6 @@
 # Roadmap
 
-Work planned for this library. All changes must be backward compatible. Status was checked against the code of version 0.8.0.
+Work planned for this library. All changes must be backward compatible. Status was checked against the code of version 0.9.0.
 
 Legend: Done, Partial, Open.
 
@@ -19,6 +19,7 @@ Legend: Done, Partial, Open.
 | `/testing` entry with an in-memory implementation | Done | `InMemoryPubSub` and `createInMemoryMessageBus` exported as `/testing` (0.6.0). The fake now models competing consumers on one subscription and redelivery to a dead letter topic |
 | Keep topic objects instead of looking them up on every publication | Done | The bus keeps the topic objects and checks a topic on its first publication only; a NOT_FOUND on publish checks it again (0.8.0) |
 | Bound the time of a publication | Done | `publishTimeoutMs` limits each client call of a publication, retries included (0.8.0). Without it a publish that keeps failing takes about 80 s (measured), longer than a 60 s gateway deadline |
+| Dead letter and retry policy on a subscription that already exists | Done | On `start()`, a declared `retryPolicy` or `deadLetterPolicy` is compared with the stored one and updated if it differs, part by part (0.9.0). If the update fails, a warning with the declared and the stored policy is logged and the bus goes on. Unit tests cover create, update, no change, a partly declared policy, the dead letter topic and the failures; an integration test on the in-memory fake and an end to end test on the emulator show the policy in the subscription and the dead lettering after the update. Not verified on a real project: the update with the identity of a deployed service (it needs `pubsub.subscriptions.update`) |
 
 ## Risks
 
