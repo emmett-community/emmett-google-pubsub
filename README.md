@@ -134,6 +134,34 @@ const messageBus = getPubSubMessageBus({
 
 The same failure mode can also strike the initial topic/subscription setup performed during `start()` - if the connection is already dead when the message bus starts, setup calls have no timeout of their own and could hang indefinitely. `setupTimeoutMs` (default: 10000) bounds those calls too.
 
+### Retry and Dead Letter Policy
+
+A subscription without a retry policy gets a message that failed again at once, and without a dead letter topic it goes on until the message expires. Declare both in `subscriptionOptions` (every subscription of the bus) or per subscriber with `subscribeWithOptions`, whose policy wins over the one of the bus:
+
+```typescript
+const messageBus = getPubSubMessageBus({
+  pubsub,
+  subscriptionOptions: {
+    retryPolicy: {
+      minimumBackoff: { seconds: 10 },
+      maximumBackoff: { seconds: 600 },
+    },
+    deadLetterPolicy: { deadLetterTopic: 'orders-dlq', maxDeliveryAttempts: 10 },
+  },
+});
+
+messageBus.subscribeWithOptions(handler, ['OrderPlaced'], {
+  subscriptionId: 'billing',
+  deadLetterPolicy: { deadLetterTopic: 'billing-dlq', maxDeliveryAttempts: 5 },
+});
+```
+
+The dead letter topic is created when it does not exist and is referenced by its fully qualified name.
+
+**A subscription that already exists.** A policy is read when the subscription is created, but a service that adds one later finds the subscription already there. So, on `start()`, when a policy is declared and the subscription exists, the stored policy is compared with the declared one and updated if it differs, part by part: only what is declared is compared, and the rest of the stored policy stays. The declared policy wins. If the update fails (for example, the identity of the service cannot update subscriptions), the bus logs a warning that carries the declared and the stored policy and goes on with the subscription as it is. `ackDeadlineSeconds` is set only when the subscription is created.
+
+**Permissions.** Updating a subscription needs `pubsub.subscriptions.update`. Forwarding to a dead letter topic needs the Pub/Sub service agent to have publisher rights on the dead letter topic and subscriber rights on the subscription; this belongs to the infrastructure, not to the library.
+
 ## API Reference
 
 ### `getPubSubMessageBus(config)`

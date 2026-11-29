@@ -116,8 +116,144 @@ export async function getOrCreateTopic(
   }
 }
 
+// The API returns the seconds of a duration as a number, a string or a Long
+type Seconds = number | string | { toNumber(): number };
+type DurationLike = { seconds?: Seconds | null } | null | undefined;
+
+const secondsOf = (duration: DurationLike): number | undefined => {
+  const seconds = duration?.seconds;
+
+  if (seconds === undefined || seconds === null) return undefined;
+  if (typeof seconds === 'number') return seconds;
+  if (typeof seconds === 'string') return Number(seconds);
+
+  return seconds.toNumber();
+};
+
+/**
+ * Brings the retry and dead letter policy of a subscription that already exists to the declared
+ * one. Only what the caller declares is compared and changed. A failure (for example, an identity
+ * that cannot update subscriptions) is logged with the declared and the current values and does
+ * not stop the bus, since the subscription still works with the policy it has.
+ */
+async function applyPolicyToExistingSubscription(
+  subscription: Subscription,
+  subscriptionName: string,
+  options: SubscriptionOptions,
+  timeoutMs: number,
+  pubsub: PubSub | undefined,
+  logger: Logger | undefined,
+): Promise<void> {
+  const declaredRetry = options.retryPolicy;
+  const declaredDeadLetter = options.deadLetterPolicy;
+
+  if (!declaredRetry && !declaredDeadLetter) {
+    return;
+  }
+
+  let current: Record<string, unknown> | undefined;
+
+  try {
+    const [metadata] = await withSetupTimeout(
+      subscription.getMetadata(),
+      `Reading subscription ${subscriptionName}`,
+      timeoutMs,
+    );
+    current = metadata as unknown as Record<string, unknown>;
+
+    const currentRetry = current.retryPolicy as
+      | { minimumBackoff?: DurationLike; maximumBackoff?: DurationLike }
+      | null
+      | undefined;
+    const currentDeadLetter = current.deadLetterPolicy as
+      | { deadLetterTopic?: string | null; maxDeliveryAttempts?: number | null }
+      | null
+      | undefined;
+
+    const changes: Record<string, unknown> = {};
+
+    if (declaredRetry) {
+      const currentMin = secondsOf(currentRetry?.minimumBackoff);
+      const currentMax = secondsOf(currentRetry?.maximumBackoff);
+      const min = declaredRetry.minimumBackoff?.seconds ?? currentMin;
+      const max = declaredRetry.maximumBackoff?.seconds ?? currentMax;
+
+      if (min !== currentMin || max !== currentMax) {
+        changes.retryPolicy = {
+          ...(min !== undefined && { minimumBackoff: { seconds: min } }),
+          ...(max !== undefined && { maximumBackoff: { seconds: max } }),
+        };
+      }
+    }
+
+    if (declaredDeadLetter) {
+      let deadLetterTopic = declaredDeadLetter.deadLetterTopic;
+      if (deadLetterTopic && pubsub) {
+        const shortName = deadLetterTopic.split('/').pop() as string;
+        deadLetterTopic = (await getOrCreateTopic(pubsub, shortName, timeoutMs))
+          .name;
+      }
+
+      const currentTopic = currentDeadLetter?.deadLetterTopic ?? undefined;
+      const currentAttempts =
+        currentDeadLetter?.maxDeliveryAttempts ?? undefined;
+      const topicWanted = deadLetterTopic ?? currentTopic;
+      const attemptsWanted =
+        declaredDeadLetter.maxDeliveryAttempts ?? currentAttempts;
+
+      if (topicWanted !== currentTopic || attemptsWanted !== currentAttempts) {
+        changes.deadLetterPolicy = {
+          ...(topicWanted && { deadLetterTopic: topicWanted }),
+          ...(attemptsWanted !== undefined && {
+            maxDeliveryAttempts: attemptsWanted,
+          }),
+        };
+      }
+    }
+
+    if (Object.keys(changes).length === 0) {
+      return;
+    }
+
+    await withSetupTimeout(
+      subscription.setMetadata(
+        changes as Parameters<Subscription['setMetadata']>[0],
+      ),
+      `Updating subscription ${subscriptionName}`,
+      timeoutMs,
+    );
+
+    safeLog.info(logger, 'Subscription policy updated to the declared one', {
+      subscription: subscriptionName,
+      changes,
+    });
+  } catch (error) {
+    safeLog.warn(
+      logger,
+      'Subscription exists with a policy different from the declared one and it was not updated',
+      {
+        subscription: subscriptionName,
+        declared: {
+          retryPolicy: declaredRetry,
+          deadLetterPolicy: declaredDeadLetter,
+        },
+        current: {
+          retryPolicy: current?.retryPolicy,
+          deadLetterPolicy: current?.deadLetterPolicy,
+        },
+        err: error,
+      },
+    );
+  }
+}
+
 /**
  * Get or create a subscription
+ *
+ * A subscription that already exists keeps what it has, except for the retry and dead letter
+ * policy: when the options declare one, it is compared with the stored policy and updated if it
+ * differs (see {@link applyPolicyToExistingSubscription}). The acknowledgement deadline is not
+ * changed on an existing subscription.
  *
  * @param topic - The topic to subscribe to
  * @param subscriptionName - Name of the subscription
@@ -125,6 +261,8 @@ export async function getOrCreateTopic(
  * @param timeoutMs - Maximum time to wait for each underlying call
  * @param pubsub - PubSub client. When given and a dead letter topic is configured, that topic
  *   is created if missing and referenced by its fully qualified name, as the API requires.
+ * @param logger - Optional logger. It receives the update of a policy, or the warning when the
+ *   update failed.
  * @returns The subscription instance
  */
 export async function getOrCreateSubscription(
@@ -133,6 +271,7 @@ export async function getOrCreateSubscription(
   options?: SubscriptionOptions,
   timeoutMs = DEFAULT_SETUP_TIMEOUT_MS,
   pubsub?: PubSub,
+  logger?: Logger,
 ): Promise<Subscription> {
   // The client options (flow control, client-side ack deadline) belong to this process, not to
   // the stored subscription, so they are passed on every call, whether it exists or not
@@ -192,6 +331,15 @@ export async function getOrCreateSubscription(
           throw createError;
         }
       }
+    } else if (options) {
+      await applyPolicyToExistingSubscription(
+        subscription,
+        subscriptionName,
+        options,
+        timeoutMs,
+        pubsub,
+        logger,
+      );
     }
 
     return subscription;

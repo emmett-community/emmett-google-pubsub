@@ -415,4 +415,67 @@ describe('Stable subscriptions on the Pub/Sub emulator', () => {
       await bus.close();
     }
   }, 90000);
+
+  it('applies the dead letter policy to a subscription that already exists, and dead-letters', async () => {
+    const prefix = getPrefix();
+    const dlqName = `${prefix}-dlq`;
+    const subscriptionName = `${prefix}-evt-SubEvent-late`;
+
+    // An earlier start of the service created the subscription with no policy
+    const earlier = createBus(prefix);
+    earlier.subscribeWithOptions(() => Promise.resolve(), ['SubEvent'], {
+      subscriptionId: 'late',
+    });
+    await earlier.start();
+    await earlier.close(); // keeps the subscription (cleanupOnClose is off)
+
+    const raw = newPubSub();
+    const [before] = await raw.subscription(subscriptionName).getMetadata();
+    expect(before.deadLetterPolicy).toBeFalsy();
+
+    const bus = createBus(prefix);
+    let attempts = 0;
+    bus.subscribeWithOptions(
+      () => {
+        attempts++;
+        throw new Error('boom');
+
+        return Promise.resolve();
+      },
+      ['SubEvent'],
+      {
+        subscriptionId: 'late',
+        deadLetterPolicy: { deadLetterTopic: dlqName, maxDeliveryAttempts: 5 },
+      },
+    );
+    // Subscription names are shared by the whole project, so this one carries the prefix
+    const dlqSub = raw.topic(dlqName).subscription(`${prefix}-dlq-inspect`);
+    const dead: Array<Record<string, string>> = [];
+
+    try {
+      await bus.start();
+
+      const [after] = await raw.subscription(subscriptionName).getMetadata();
+      expect(after.deadLetterPolicy).toMatchObject({
+        deadLetterTopic: expect.stringContaining(dlqName) as string,
+        maxDeliveryAttempts: 5,
+      });
+
+      await dlqSub.create();
+      dlqSub.on('message', (m) => {
+        dead.push(m.attributes);
+        m.ack();
+      });
+
+      await bus.publish(eventOf('poison', { messageId: 'poison-late' }));
+      await waitFor(() => dead.length === 1, 60000, 250);
+
+      expect(attempts).toBeGreaterThanOrEqual(5);
+      expect(dead[0]).toMatchObject({ messageId: 'poison-late' });
+    } finally {
+      await dlqSub.close().catch(() => undefined);
+      await raw.close();
+      await bus.close();
+    }
+  }, 90000);
 });

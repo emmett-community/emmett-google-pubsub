@@ -294,6 +294,7 @@ export function getPubSubMessageBus(
         subscriptionOptions,
         setupTimeoutMs,
         config.pubsub,
+        logger,
       );
       createMessageListener(
         subscription,

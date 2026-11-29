@@ -421,6 +421,118 @@ describe('Subscriptions Integration Tests', () => {
       expect(dead[0].attributes).toMatchObject({ messageId: 'poison-1' });
     });
 
+    it('applies the policy to a subscription that already exists, and then dead-letters', async () => {
+      const pubsub = new InMemoryPubSub();
+      const prefix = 'late';
+      // Created by an earlier start of the service, with no policy
+      const existing = pubsub
+        .topic(topicOf(prefix))
+        .subscription(`${prefix}-evt-TestEvent-failing`);
+      await existing.create();
+      expect(
+        (await existing.getMetadata())[0].deadLetterPolicy,
+      ).toBeUndefined();
+
+      const bus = track(
+        createInMemoryMessageBus({ pubsub, topicPrefix: prefix }),
+      );
+      let attempts = 0;
+      bus.subscribeWithOptions(
+        () => {
+          attempts++;
+          throw new Error('boom');
+
+          return Promise.resolve();
+        },
+        ['TestEvent'],
+        {
+          subscriptionId: 'failing',
+          deadLetterPolicy: {
+            deadLetterTopic: 'late-dlq',
+            maxDeliveryAttempts: 3,
+          },
+          retryPolicy: {
+            minimumBackoff: { seconds: 10 },
+            maximumBackoff: { seconds: 600 },
+          },
+        },
+      );
+      await bus.start();
+
+      const [metadata] = await existing.getMetadata();
+      expect(metadata.deadLetterPolicy).toEqual({
+        deadLetterTopic: 'late-dlq',
+        maxDeliveryAttempts: 3,
+      });
+      expect(metadata.retryPolicy).toEqual({
+        minimumBackoff: { seconds: 10 },
+        maximumBackoff: { seconds: 600 },
+      });
+
+      const dead: unknown[] = [];
+      const dlqSub = pubsub.topic('late-dlq').subscription('inspect');
+      await dlqSub.create();
+      dlqSub.on('message', (m: { ack(): void }) => {
+        dead.push(m);
+        m.ack();
+      });
+
+      await bus.publish(withMetadata({ messageId: 'poison-2' }));
+      await waitFor(() => dead.length === 1);
+
+      expect(attempts).toBe(3);
+    });
+
+    it('keeps working, and warns, when the policy of an existing subscription cannot be updated', async () => {
+      const pubsub = new InMemoryPubSub();
+      const prefix = 'noupdate';
+      const existing = pubsub
+        .topic(topicOf(prefix))
+        .subscription(`${prefix}-evt-TestEvent-svc`);
+      await existing.create();
+      jest
+        .spyOn(existing, 'setMetadata')
+        .mockRejectedValue(new Error('7 PERMISSION_DENIED'));
+      const logger = {
+        debug: jest.fn(),
+        info: jest.fn(),
+        warn: jest.fn(),
+        error: jest.fn(),
+      };
+      const bus = track(
+        createInMemoryMessageBus({
+          pubsub,
+          topicPrefix: prefix,
+          observability: { logger },
+        }),
+      );
+      const received: string[] = [];
+      bus.subscribeWithOptions(
+        (e: TestEvent) => Promise.resolve(void received.push(e.data.id)),
+        ['TestEvent'],
+        {
+          subscriptionId: 'svc',
+          deadLetterPolicy: {
+            deadLetterTopic: 'noupdate-dlq',
+            maxDeliveryAttempts: 5,
+          },
+        },
+      );
+
+      await bus.start();
+      await bus.publish(createTestEvent('1', 'v'));
+      await waitFor(() => received.length === 1);
+
+      const warnings = logger.warn.mock.calls.filter(([, message]) =>
+        String(message).includes('not updated'),
+      );
+      expect(warnings).toHaveLength(1);
+      const [context] = warnings[0] as [Record<string, unknown>];
+      expect(context).toMatchObject({
+        subscription: `${prefix}-evt-TestEvent-svc`,
+      });
+    });
+
     it('does not dead-letter a message that succeeds on retry', async () => {
       const pubsub = new InMemoryPubSub();
       const bus = track(

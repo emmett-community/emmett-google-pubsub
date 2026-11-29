@@ -10,6 +10,16 @@ type DeadLetterPolicy = {
   maxDeliveryAttempts?: number;
 };
 
+type RetryPolicy = {
+  minimumBackoff?: { seconds: number };
+  maximumBackoff?: { seconds: number };
+};
+
+type SubscriptionPolicies = {
+  retryPolicy?: RetryPolicy;
+  deadLetterPolicy?: DeadLetterPolicy;
+};
+
 const DEFAULT_MAX_DELIVERY_ATTEMPTS = 5;
 
 class InMemoryMessage {
@@ -45,6 +55,7 @@ class InMemorySubscription extends EventEmitter {
   private created = false;
   private closed = false;
   private deadLetterPolicy?: DeadLetterPolicy;
+  private retryPolicy?: RetryPolicy;
   private nextListener = 0;
 
   constructor(
@@ -58,14 +69,45 @@ class InMemorySubscription extends EventEmitter {
     return Promise.resolve([this.created]);
   }
 
-  create(config?: {
-    deadLetterPolicy?: DeadLetterPolicy;
-  }): Promise<[InMemorySubscription]> {
+  create(config?: SubscriptionPolicies): Promise<[InMemorySubscription]> {
     this.created = true;
     this.closed = false;
     this.deadLetterPolicy = config?.deadLetterPolicy;
+    this.retryPolicy = config?.retryPolicy;
     this.topic.registerSubscription(this);
     return Promise.resolve([this]);
+  }
+
+  /** The stored policies, as the API returns them. Fails with NOT_FOUND until it is created. */
+  getMetadata(): Promise<[SubscriptionPolicies & { name: string }]> {
+    if (!this.created) {
+      return Promise.reject(notFound(this.name));
+    }
+    return Promise.resolve([
+      {
+        name: this.name,
+        ...(this.retryPolicy && { retryPolicy: this.retryPolicy }),
+        ...(this.deadLetterPolicy && {
+          deadLetterPolicy: this.deadLetterPolicy,
+        }),
+      },
+    ]);
+  }
+
+  /** Replaces the retry or the dead letter policy that the metadata carries, as an update does. */
+  setMetadata(
+    metadata: SubscriptionPolicies,
+  ): Promise<[SubscriptionPolicies & { name: string }]> {
+    if (!this.created) {
+      return Promise.reject(notFound(this.name));
+    }
+    if (metadata.retryPolicy) {
+      this.retryPolicy = metadata.retryPolicy;
+    }
+    if (metadata.deadLetterPolicy) {
+      this.deadLetterPolicy = metadata.deadLetterPolicy;
+    }
+    return this.getMetadata();
   }
 
   delete(): Promise<[void]> {
